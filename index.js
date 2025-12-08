@@ -18,31 +18,41 @@ const PORT = process.env.PORT || 5000;
 const API_KEY = process.env.GEMINI_API_KEY;
 
 if (!API_KEY) {
-  console.log("⚠️ No Gemini key → using fallback AI templates only.");
+  console.log("❌ ERROR: Gemini API key missing! AI generation will fail.");
 }
 
-// ==== SSE Clients ====
+// ===== SSE Clients =====
 const sseClients = new Map();
-
-// Send SSE message
 function sendSSE(buildId, text) {
   const clients = sseClients.get(buildId);
   if (!clients) return;
-  for (const res of clients) {
-    try {
-      res.write(`data: ${text.replace(/\n/g, " ")}\n\n`);
-    } catch {}
-  }
+  for (const res of clients) res.write(`data: ${text}\n\n`);
 }
 
-// Create safe folder name
+// ===== Clean project name =====
 function makeProjectName(prompt = "project") {
-  let p = prompt.toLowerCase().replace(/[^a-z0-9\s-]/g, "").trim().slice(0, 40);
+  let p = prompt.toLowerCase().replace(/[^a-z0-9\s-]/g, "").trim();
   return p || "project";
 }
 
-// ==== BASE TEMPLATE FILES ====
+// ===== Base React + Vite + Tailwind =====
 const BASE_FILES = {
+  "index.html": `<!DOCTYPE html>
+<html>
+  <head><meta charset="UTF-8" /><title>Preview</title></head>
+  <body><div id="root"></div><script type="module" src="/src/main.jsx"></script></body>
+</html>`,
+
+  "src/main.jsx": `import React from "react";
+import ReactDOM from "react-dom/client";
+import App from "./App.jsx";
+import "./index.css";
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);`,
+
+  "src/index.css": `@tailwind base;
+@tailwind components;
+@tailwind utilities;`,
+
   "package.json": JSON.stringify({
     name: "ai-generated",
     version: "1.0.0",
@@ -53,101 +63,80 @@ const BASE_FILES = {
       "react-dom": "^18.2.0",
       "react-router-dom": "^6.22.3",
     },
-    devDependencies: {
-      vite: "^5.0.0",
-      "@vitejs/plugin-react": "^4.0.0",
-      tailwindcss: "^3.4.0",
-      postcss: "^8.4.38",
-      autoprefixer: "^10.4.19",
-    },
   }, null, 2),
-
-  "vite.config.js": `import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
-export default defineConfig({ plugins: [react()] });`,
-
-  "index.html": `<!DOCTYPE html>
-<html>
-  <head><meta charset="UTF-8" /><title>Preview</title></head>
-  <body><div id="root"></div><script type="module" src="/src/main.jsx"></script></body>
-</html>`,
-
-  "src/main.jsx": `import React from "react";
-import ReactDOM from "react-dom/client";
-import App from "./App.jsx";
-ReactDOM.createRoot(document.getElementById("root")).render(<App />);`,
-
-  "src/index.css": `@tailwind base;
-@tailwind components;
-@tailwind utilities;`,
 };
 
-// ==== AI File Generator (fallback only when no API key) ====
-async function generateAIFiles(prompt) {
-  if (!API_KEY) {
-    return {
-      steps: ["npm install", "npm run dev"],
-      files: {
-        "src/App.jsx": `export default function App(){
-  return <div style={{padding:20}}>
-    <h1 style={{fontSize:32,fontWeight:"bold"}}>AI Fallback Site</h1>
-    <p>No Gemini API key provided.</p>
-  </div>;
-}`,
-      },
-    };
-  }
+// ===== Gemini AI =====
+const GEMINI_URL =
+  "https://generativelanguage.googleapis.com/v1/models/gemini-2.5-flash:generateContent";
 
+async function generateAIFiles(prompt) {
   try {
-    const system = `
-You are an expert React + Tailwind developer. Return ONLY JSON:
-{ "steps": [...], "files": { "src/App.jsx": "...", "...": "..." } }
-No markdown.
+    const instruct = `
+You are an expert React + Tailwind developer. 
+Generate a COMPLETE mini React project structure.
+
+Return ONLY JSON like this (NO MARKDOWN):
+{
+  "steps": ["npm install", "npm run dev"],
+  "files": {
+      "src/App.jsx": "...",
+      "src/components/Hero.jsx": "...",
+      "src/pages/Home.jsx": "..."
+  }
+}
+The JSON MUST be valid. The code must be real JSX with imports.
+Add at least: Navbar, Hero section, Footer.
 `;
 
-    const resp = await axios.post(
-      `https://generativelanguage.googleapis.com/v1/models/gemini-2.5-flash:generateContent?key=${API_KEY}`,
+    const res = await axios.post(
+      `${GEMINI_URL}?key=${API_KEY}`,
       {
         contents: [
           {
             role: "user",
-            parts: [{ text: system }, { text: `Prompt: ${prompt}` }],
+            parts: [{ text: instruct }, { text: `User Prompt: ${prompt}` }],
           },
         ],
-      }
+      },
+      { headers: { "Content-Type": "application/json" } }
     );
 
-    let text = resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-    text = text.replace(/```json/gi, "").replace(/```/gi, "").trim();
+    let txt =
+      res.data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
 
-    return JSON.parse(text);
-  } catch {
+    txt = txt.replace(/```json/gi, "").replace(/```/gi, "").trim();
+
+    return JSON.parse(txt);
+  } catch (err) {
+    console.log("❌ Gemini AI Error:", err.message);
     return {
       steps: ["npm install", "npm run dev"],
       files: {
         "src/App.jsx": `export default function App(){
-  return <h1>Error parsing Gemini. Using fallback.</h1>;
+  return <h1 style={{padding:20}}>Gemini failed. Fallback used.</h1>;
 }`,
       },
     };
   }
 }
 
-// Write files into folder
+// ===== Write files =====
 function writeFiles(base, files) {
   for (const [file, content] of Object.entries(files)) {
-    const full = path.join(base, file);
-    fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.writeFileSync(full, content, "utf8");
+    const fullPath = path.join(base, file);
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, content);
   }
 }
 
-// ============================================
-// 🟢 MAIN ENDPOINT — /generate
-// ============================================
+// ==============================================================
+//  POST /generate
+// ==============================================================
 app.post("/generate", async (req, res) => {
   try {
     const { prompt } = req.body;
+
     if (!prompt) return res.status(400).json({ error: "Prompt required" });
 
     const projectName = makeProjectName(prompt);
@@ -156,58 +145,57 @@ app.post("/generate", async (req, res) => {
 
     fs.mkdirSync(basePath, { recursive: true });
 
-    // Write base files
+    // Write base template
     writeFiles(basePath, BASE_FILES);
 
-    // AI-generated files
+    // Generate AI Files
     const ai = await generateAIFiles(prompt);
+
     writeFiles(basePath, ai.files);
 
-    // Create ZIP
+    // Zip file
     const zipPath = path.join(os.tmpdir(), `${projectName}.zip`);
     await new Promise((resolve, reject) => {
       const output = fs.createWriteStream(zipPath);
       const archive = archiver("zip", { zlib: { level: 9 } });
 
+      archive.pipe(output);
+      archive.directory(basePath, false);
+
       archive.on("error", reject);
       output.on("close", resolve);
 
-      archive.pipe(output);
-      archive.directory(basePath, false);
       archive.finalize();
     });
 
-    // Simulate build logs through SSE (no real build)
-    setTimeout(() => sendSSE(buildId, "Creating virtual build..."), 200);
-    setTimeout(() => sendSSE(buildId, "Optimizing components..."), 400);
-    setTimeout(() => sendSSE(buildId, "Preparing preview..."), 600);
-    setTimeout(() => sendSSE(buildId, "DONE"), 800);
+    // Fake Build Logs (SSE)
+    setTimeout(() => sendSSE(buildId, "Generating files..."), 200);
+    setTimeout(() => sendSSE(buildId, "Preparing preview..."), 500);
+    setTimeout(() => sendSSE(buildId, "DONE"), 1200);
 
-    // Respond
     res.json({
-      projectName,
       buildId,
+      projectName,
       previewUrl: `/preview/${buildId}/index.html`,
       downloadUrl: `/download/${projectName}.zip`,
       files: ai.files,
       steps: ai.steps,
     });
   } catch (err) {
-    console.error("❌ SERVER ERROR:", err);
+    console.log("❌ SERVER ERROR:", err);
     res.status(500).json({ error: err.message });
   }
 });
 
-// ============================================
-// 🟢 SSE — Build Logs
-// ============================================
+// ==============================================================
+//  SSE build logs
+// ==============================================================
 app.get("/events/:buildId", (req, res) => {
   const { buildId } = req.params;
 
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Connection", "keep-alive");
-  res.flushHeaders?.();
 
   const clients = sseClients.get(buildId) || new Set();
   clients.add(res);
@@ -216,9 +204,7 @@ app.get("/events/:buildId", (req, res) => {
   res.write(`data: CONNECTED\n\n`);
 
   const heartbeat = setInterval(() => {
-    try {
-      res.write(": keepalive\n\n");
-    } catch {}
+    res.write(": keepalive\n\n");
   }, 15000);
 
   req.on("close", () => {
@@ -227,31 +213,31 @@ app.get("/events/:buildId", (req, res) => {
   });
 });
 
-// ============================================
-// 🟢 Preview raw source (no build)
-// ============================================
+// ==============================================================
+//  Preview raw files
+// ==============================================================
 app.get("/preview/:buildId/*", (req, res) => {
   const buildId = req.params.buildId;
   const filePath = req.params[0];
 
-  const basePath = path.join(os.tmpdir(), buildId);
-  const fullPath = path.join(basePath, filePath);
+  const bp = path.join(os.tmpdir(), buildId);
+  const full = path.join(bp, filePath);
 
-  if (!fs.existsSync(fullPath)) {
-    return res.status(404).send("File not found.");
-  }
-
-  res.sendFile(fullPath);
+  if (!fs.existsSync(full)) return res.status(404).send("Not found");
+  res.sendFile(full);
 });
 
-// ============================================
-// 🟢 ZIP DOWNLOAD
-// ============================================
+// ==============================================================
+//  Download ZIP
+// ==============================================================
 app.get("/download/:zipName", (req, res) => {
-  const p = path.join(os.tmpdir(), req.params.zipName);
-  if (!fs.existsSync(p)) return res.status(404).send("Zip not found");
-  res.download(p);
+  const file = path.join(os.tmpdir(), req.params.zipName);
+  if (!fs.existsSync(file)) return res.status(404).send("Not found");
+  res.download(file);
 });
 
-// START SERVER
-app.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`));
+// ==============================================================
+
+app.listen(PORT, () =>
+  console.log(`🚀 Backend running perfectly on port ${PORT}`)
+);
